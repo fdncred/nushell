@@ -1,0 +1,74 @@
+# Temporary: builds only nu.exe the way release-pkg.nu does, once with thin and once with fat LTO,
+# and records how much memory each takes. Delete it before this branch is merged.
+name: Windows nu size
+
+on:
+  push:
+    branches:
+      - windows_release_size
+
+permissions:
+  contents: read
+
+jobs:
+  nu:
+    name: nu.exe, ${{ matrix.lto }} LTO
+    strategy:
+      fail-fast: false
+      matrix:
+        lto: [thin, fat]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Update Rust Toolchain Target
+      shell: bash
+      run: echo "targets = ['$TARGET']" >> rust-toolchain.toml
+
+    - name: Setup Rust toolchain
+      uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      with:
+        cache: false
+        rustflags: ''
+        build-warnings: warn
+
+    - name: Build nu
+      shell: pwsh
+      run: |
+        $log = "$env:RUNNER_TEMP\memory.csv"
+        $sampler = Start-Job -ArgumentList $log -ScriptBlock {
+          param($log)
+          'time,free_mb,free_commit_mb,rustc_mb' | Out-File $log
+          while ($true) {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $rustc = (Get-Process rustc -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Maximum).Maximum
+            '{0:HH:mm:ss},{1:F0},{2:F0},{3:F0}' -f (Get-Date), ($os.FreePhysicalMemory / 1KB), ($os.FreeVirtualMemory / 1KB), ($rustc / 1MB) | Out-File $log -Append
+            Start-Sleep 5
+          }
+        }
+        $start = Get-Date
+        cargo build --locked --release --workspace --exclude nu-test-support --bin nu --target $env:TARGET
+        $code = $LASTEXITCODE
+        $minutes = [math]::Round(((Get-Date) - $start).TotalMinutes, 1)
+        Stop-Job $sampler
+        $rows = Import-Csv $log
+        $peak = ($rows.rustc_mb | ForEach-Object { [int]$_ } | Measure-Object -Maximum).Maximum
+        $free = ($rows.free_mb | ForEach-Object { [int]$_ } | Measure-Object -Minimum).Minimum
+        $exe = "target\$env:TARGET\release\nu.exe"
+        $size = if (Test-Path $exe) { (Get-Item $exe).Length } else { 'none' }
+        "$env:CARGO_PROFILE_RELEASE_LTO LTO: exit $code, $size bytes, $minutes min, largest rustc $peak MB, lowest free memory $free MB" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+        exit $code
+
+    - name: Upload nu.exe and the memory log
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: nu-${{ matrix.lto }}
+        path: |
+          target/x86_64-pc-windows-msvc/release/nu.exe
+          ${{ runner.temp }}/memory.csv
+        if-no-files-found: warn
